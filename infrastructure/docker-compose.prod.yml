@@ -1,0 +1,65 @@
+# Production override for a single Linux VPS. Use together with docker-compose.yml:
+#   make prod-up        (see docs/deploy-vps.md)
+# Needs Docker Compose >= 2.24 (uses !reset). Only Caddy publishes ports (80/443); everything else stays on the Docker network
+# or on 127.0.0.1 (n8n, reach it with an SSH tunnel).
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "5" }   # stop container logs filling the disk
+
+services:
+  postgres:
+    logging: *logging
+    restart: unless-stopped
+    ports: !reset []                       # no host access; use `docker compose exec postgres psql`
+
+  backend:
+    logging: *logging
+    restart: unless-stopped
+    build: { context: .., dockerfile: infrastructure/Dockerfile.backend-prod }
+    ports: !reset []
+    environment:
+      APP_ENV: production                  # refuses the mock LLM, macOS `say` and weak secrets; hides /docs
+      CORS_ORIGINS: https://${DOMAIN:?set DOMAIN in .env}
+      YOUTUBE_REDIRECT_URI: https://${DOMAIN}/api/youtube/oauth/callback
+      MANIFESTS_ROOT: /data/manifests      # inside the studio-data volume (the stock path would be lost on rebuild)
+      KOKORO_MODEL: /voice/models/kokoro/kokoro-v1.0.onnx
+      KOKORO_VOICES: /voice/models/kokoro/voices-v1.0.bin
+    volumes:
+      - studio-data:/data
+      - ../voice/models:/voice/models:ro
+
+  frontend:
+    logging: *logging
+    restart: unless-stopped
+    build:
+      context: ../frontend
+      args: { NEXT_PUBLIC_API_URL: "https://${DOMAIN}" }   # baked in at build time; rebuild if the domain changes
+    environment: { NEXT_PUBLIC_API_URL: "https://${DOMAIN}" }
+    ports: !reset []
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ >/dev/null || exit 1"], interval: 30s, timeout: 5s, retries: 5, start_period: 20s }
+
+  n8n:
+    logging: *logging
+    restart: unless-stopped
+    environment:
+      STUDIO_API_URL: http://backend:8000
+      STUDIO_DASHBOARD_URL: https://${DOMAIN}
+      # n8n stays on 127.0.0.1:5678 and is reached through `ssh -L 5678:localhost:5678 user@vps` -> http://localhost:5678,
+      # so the base values from docker-compose.yml (http://localhost:5678, N8N_SECURE_COOKIE=false) are correct as they are.
+
+  caddy:
+    logging: *logging
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment: { DOMAIN: "${DOMAIN}" }
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      backend: { condition: service_healthy }
+      frontend: { condition: service_healthy }
+    networks: [web]
+
+volumes: { caddy-data: {}, caddy-config: {} }

@@ -1,0 +1,24 @@
+# Caddy obtains and renews Let's Encrypt certificates automatically. DOMAIN comes from .env (via docker-compose.prod.yml).
+{$DOMAIN} {
+	encode zstd gzip
+	@api path /api/*
+	handle @api {
+		reverse_proxy backend:8000 {
+			transport http {
+				response_header_timeout 300s   # long-running calls (uploads, synchronous generation)
+			}
+		}
+	}
+	handle {
+		reverse_proxy frontend:3000
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+	request_body {
+		max_size 520MB   # recording uploads (API enforces 500MB)
+	}
+}

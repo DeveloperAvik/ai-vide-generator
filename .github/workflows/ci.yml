@@ -98,3 +98,19 @@ jobs:
           node-version: "22"
       - run: npm audit --audit-level=high --prefix frontend
       - run: npm audit --audit-level=high --prefix video-engine
+
+  deploy-config:
+    name: Production deploy config (compose + images)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate merged compose config
+        run: |
+          printf 'DOMAIN=studio.example.com\nPOSTGRES_PASSWORD=x\nN8N_ENCRYPTION_KEY=x\nSERVICE_TOKEN=x\n' > .env
+          docker compose -f infrastructure/docker-compose.yml -f infrastructure/docker-compose.prod.yml --env-file .env --profile full config -q
+      - name: Build production backend image
+        run: docker build -f infrastructure/Dockerfile.backend-prod -t ciphercast-backend-prod .
+      - name: Backend imports Kokoro and starts in production mode
+        run: |
+          docker run --rm -e APP_ENV=production -e SECRET_KEY=$(openssl rand -hex 32) --entrypoint python ciphercast-backend-prod -c "import kokoro_onnx, soundfile; import app.main"
