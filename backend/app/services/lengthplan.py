@@ -84,6 +84,29 @@ def sections_for(security: bool) -> list[tuple[str, float, str]]:
 assert abs(sum(f for _, f, _ in SECTIONS) - 1) < 1e-9
 
 
+AUTO = 0  # Lesson.estimated_minutes while the length is still undecided: run_script() resolves it from the gathered content
+SOURCE_WORDS_CAP = 3000  # one long page must not decide the length alone
+WORDS_PER_EXTRA_MINUTE = 900  # gathered source words that support one more minute of narration beyond the 5-minute floor
+BROAD_CUES = ("complete", "full ", "guide", "deep dive", "masterclass", "comprehensive", "overview", "architecture", "fundamentals", "end-to-end", "from scratch", "in depth", "in-depth")
+
+
+def plan_minutes(title: str, summary: str, sources, draft: bool = False) -> int:
+    """Pick the video length (whole minutes, 5-25) from the topic and the content gathered for it, instead of a fixed number.
+    Researched lesson: the amount of distinct verified source material sets the length (more to say -> longer video).
+    Draft / no usable sources: nothing was gathered, so the breadth of the topic itself decides (broad cues, long titles and summaries)."""
+    material = 0
+    if not draft:
+        for x in sources:
+            if getattr(x, "verified", False) and getattr(x, "kind", "") != "model_suggested":
+                material += min(SOURCE_WORDS_CAP, len((getattr(x, "full_text", "") or getattr(x, "excerpt", "") or "").split()))
+    if material:
+        minutes = 5 + material / WORDS_PER_EXTRA_MINUTE
+    else:
+        text = f"{title} {summary}".lower()
+        minutes = 5 + 2 * sum(c in text for c in BROAD_CUES) + 0.25 * max(0, len(f"{title} {summary}".split()) - 8)
+    return int(min(MAX_VIDEO_S // 60, max(MIN_VIDEO_S // 60, round(minutes))))
+
+
 def validate_request(minutes: float) -> None:
     """Pre-generation validation: the supported range is 5-25 minutes."""
     if not MIN_VIDEO_S / 60 <= minutes <= MAX_VIDEO_S / 60:

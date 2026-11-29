@@ -61,7 +61,7 @@ class CourseDetail(CourseOut):
 class QuickVideoIn(BaseModel):
     topic: str = Field(min_length=3, max_length=200)
     domain: str = "general"
-    minutes: int = Field(5, ge=5, le=25)
+    minutes: int | None = Field(None, ge=5, le=25, description="Omit for automatic length: decided from the topic and the content gathered for it")
 
 
 class ApprovalIn(BaseModel):

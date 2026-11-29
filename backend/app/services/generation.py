@@ -165,8 +165,10 @@ class SectionScene(Scene):
         return v
 
 
+# one model call returns a few scenes (budget <= CHUNK_WORDS); a chunked section stitches several calls together
+
 class SectionOut(Strict):
-    scenes: list[SectionScene] = Field(min_length=1, max_length=12)
+    scenes: list[SectionScene] = Field(min_length=1, max_length=40)
 
 
 log = logging.getLogger("studio.storyboard")
@@ -174,6 +176,8 @@ MAX_CORRECTIONS = 2
 SCRIPT_MAX_CORRECTIONS = 4  # a local model usually undershoots by a little each pass; the longest draft is kept
 SECTION_MIN_SLACK_WORDS = 15  # tiny sections get an absolute allowance as well
 QUICK_SECTION_TOLERANCE = 0.25  # quick draft: a section this close to its budget is used as written, without expand/trim rewrites
+SECTION_CARRY_MIN, SECTION_CARRY_MAX = 0.8, 1.5  # later sections may be asked for this share of their nominal budget to make up earlier misses
+CHUNK_WORDS = 200  # largest section budget asked for in a single model call
 SECTION_HARD_TOLERANCE = 0.45  # after corrections, a section further than this from budget fails the whole generation
 
 
@@ -310,6 +314,98 @@ def _fit_narration(llm: LLMProvider, lesson: Lesson, name: str, guide: str, out:
     return SectionOut(scenes=scenes)
 
 
+def _norm_join(sents: list[str]) -> str:
+    return " ".join(w.strip(".,;:!?\"'()").lower() for t in sents for w in t.split())
+
+
+def _drop_echoed_sentences(parts: dict[str, list[Scene]], rounds: int = 5) -> None:
+    """For each pair of scenes sharing a long phrase, remove the sentence(s) holding it from the LATER scene, keeping at least one sentence."""
+    for _ in range(rounds):
+        keys = [(n, i) for n, _f, _g in lengthplan.SECTIONS for i in range(len(parts[n]))]
+        flat = [parts[n][i] for n, i in keys]
+        changed = False
+        for _x, y, reason in lengthplan.repetition_pairs(flat):
+            if '"' not in reason:
+                continue
+            phrase = reason.split('"')[1]
+            n, i = keys[y]
+            sents = re.split(r"(?<=[.!?])\s+", parts[n][i].narration.strip())
+            keep = [t for t in sents if phrase not in " ".join(w.strip(".,;:!?\"'()").lower() for w in t.split())]
+            if keep and len(keep) < len(sents):
+                parts[n][i] = parts[n][i].model_copy(update={"narration": " ".join(keep)})
+                changed = True
+            elif len(sents) > 1 and (cut := next((t for t in range(len(sents)) if phrase not in _norm_join(sents[:t] + sents[t + 1:])), None)) is not None:
+                # the phrase straddles two sentences ("...from the TGS. Now, ..."): dropping either one breaks it
+                parts[n][i] = parts[n][i].model_copy(update={"narration": " ".join(sents[:cut] + sents[cut + 1:])})
+                changed = True
+            elif not keep:  # the phrase sits in every sentence (often a single-sentence scene): cut just those words
+                words = parts[n][i].narration.split()
+                norm = [w.strip(".,;:!?\"'()").lower() for w in words]
+                k = len(phrase.split())
+                for j in range(len(words) - k + 1):
+                    if " ".join(norm[j:j + k]) == phrase:
+                        rest = words[:j] + words[j + k:]
+                        if len(rest) >= 3:
+                            parts[n][i] = parts[n][i].model_copy(update={"narration": " ".join(rest)})
+                            changed = True
+                        break
+        if not changed:
+            return
+
+
+def _ensure_demo(llm: LLMProvider, scenes: list) -> list:
+    """A demo section needs a terminal or code scene, but a small model leaves that payload empty and the scene is downgraded to a slide.
+    Turn the longest slide-like scene into a terminal scene whose lines are derived FROM its own narration (illustrative output only)."""
+    if any(sc.type in ("code", "terminal", "browser") for sc in scenes):
+        return scenes
+    pool = [i for i, sc in enumerate(scenes) if sc.type in ("slide", "diagram", "instructor")]
+    if not pool:
+        return scenes
+    i = max(pool, key=lambda k: len(scenes[k].narration.split()))
+    try:
+        raw = llm.complete_text("You write short terminal transcripts for a lab walkthrough. Output ONLY the terminal lines, no commentary, no code fences.",
+                                f"NARRATION: {scenes[i].narration}\n\nWrite 4 to 8 terminal lines that show what the narration describes: a `$ command` line, then its ILLUSTRATIVE output, in an authorized lab on a benign sample. "
+                                "Only analysis, inspection or defensive commands; no exploit strings. At most 90 characters per line.", 400)
+    except Exception as e:  # noqa: BLE001 - best-effort repair: the quality gate still blocks a storyboard without a demo scene
+        log.warning("could not derive a terminal scene for the demo: %s", e)
+        return scenes
+    lines = [x.rstrip()[:100] for x in re.sub(r"```\w*", "", raw).splitlines() if x.strip()][:12]
+    if len(lines) < 2:  # a refusal or a one-word answer is not a transcript (prompts vary: `$`, `(gdb)`, `C:\\>`)
+        return scenes
+    out = list(scenes)
+    out[i] = scenes[i].model_copy(update={"type": "terminal", "terminal_lines": lines, "mermaid": None, "mode3d": None, "visualization": None})
+    return out
+
+
+def _write_part(llm: LLMProvider, lesson: Lesson, script: dict, name: str, guide: str, want: int, covered: list[str], prior: list, quick: bool, label: str = "") -> SectionOut:
+    """One section (or one chunk of it): up to MAX_CORRECTIONS+1 JSON attempts, the one closest to `want` wins, then a prose expand/trim fit."""
+    feedback, best = "", None  # best = (relative error, scenes, words): the attempt closest to budget wins, not merely the last one
+    for attempt in range(1 if quick else MAX_CORRECTIONS + 1):
+        out = _ask(llm, "storyboard_section", _section_prompt(lesson, script, name, guide, want, covered, feedback), SectionOut, retries=2, domain=domains.of_lesson(lesson).key)
+        words = sum(len(s.narration.split()) for s in out.scenes)
+        repeats = lengthplan.repetition_issues(prior + out.scenes) + lengthplan.speakability_issues(out.scenes) + lengthplan.claim_issues(out.scenes)
+        err = abs(words - want) / want + (1.0 if repeats else 0.0)
+        log.info("lesson %s section %s%s: attempt %d/%d %d words (budget %d)%s", lesson.id, name, label, attempt + 1, 1 if quick else MAX_CORRECTIONS + 1, words, want,
+                 f", issues: {repeats[:2]}" if repeats else "")
+        if best is None or err < best[0]:
+            best = (err, out, words)
+        if lengthplan.within(words, want) and not repeats:
+            break
+        lo, hi = int(want * 0.9), int(want * 1.1)
+        n = lengthplan.scene_count(want)
+        feedback = (f"Your previous answer had {words} narration words but the budget is {want} (accept {lo}-{hi}). "
+                    f"Write exactly {n} scenes of about {want // n} words each. "
+                    f"{'Add concrete technical detail and a worked example, not filler' if words < lo else 'Cut the least useful sentences'}; keep the same scene types.\n"
+                    f"YOUR PREVIOUS ANSWER (revise it, do not start over): {json.dumps([{'type': x.type, 'narration': x.narration} for x in out.scenes])}")
+        if repeats:
+            feedback += f" Also fix: {'; '.join(repeats[:3])}"
+    _, out, words = best
+    if not lengthplan.within(words, want) and not (quick and abs(words - want) <= max(QUICK_SECTION_TOLERANCE * want, SECTION_MIN_SLACK_WORDS)):  # JSON answers cannot be made to hit the budget: expand/trim scene by scene as prose
+        out = _fit_narration(llm, lesson, name, guide, out, want, covered)
+        words = sum(len(s.narration.split()) for s in out.scenes)
+    return out
+
+
 def build_storyboard_by_sections(lesson: Lesson, script: dict, llm: LLMProvider, work_dir: Path | None = None) -> StoryboardData:
     """One LLM call per section against its word budget; sections that miss by >12% are re-asked (max 2 rounds);
     the stitched result must land within +-20% of the total budget or generation fails (nothing is saved).
@@ -337,39 +433,28 @@ def build_storyboard_by_sections(lesson: Lesson, script: dict, llm: LLMProvider,
                 else:
                     covered += [_covered_note(s) for s in parts[name]]
                     continue
-        feedback, best = "", None  # best = (relative error, scenes, words): the attempt closest to budget wins, not merely the last one
-        for attempt in range(1 if quick else MAX_CORRECTIONS + 1):
-            out = _ask(llm, "storyboard_section", _section_prompt(lesson, script, name, guide, bud[name], covered, feedback), SectionOut, retries=2, domain=domains.of_lesson(lesson).key)
-            words = sum(len(s.narration.split()) for s in out.scenes)
-            repeats = lengthplan.repetition_issues([n for p_ in parts.values() for n in p_] + out.scenes) + lengthplan.speakability_issues(out.scenes) + lengthplan.claim_issues(out.scenes)
-            err = abs(words - bud[name]) / bud[name] + (1.0 if repeats else 0.0)
-            log.info("lesson %s section %s: attempt %d/%d %d words (budget %d)%s", lesson.id, name, attempt + 1, 1 if quick else MAX_CORRECTIONS + 1, words, bud[name],
-                     f", issues: {repeats[:2]}" if repeats else "")
-            if best is None or err < best[0]:
-                best = (err, out, words)
-            if lengthplan.within(words, bud[name]) and not repeats:
-                break
-            lo, hi = int(bud[name] * 0.9), int(bud[name] * 1.1)
-            n = lengthplan.scene_count(bud[name])
-            feedback = (f"Your previous answer had {words} narration words but the budget is {bud[name]} (accept {lo}-{hi}). "
-                        f"Write exactly {n} scenes of about {bud[name] // n} words each. "
-                        f"{'Add concrete technical detail and a worked example, not filler' if words < lo else 'Cut the least useful sentences'}; keep the same scene types.\n"
-                        f"YOUR PREVIOUS ANSWER (revise it, do not start over): {json.dumps([{'type': x.type, 'narration': x.narration} for x in out.scenes])}")
-            if repeats:
-                feedback += f" Also fix: {'; '.join(repeats[:3])}"
-        _, out, words = best
-        if not lengthplan.within(words, bud[name]) and not (quick and abs(words - bud[name]) <= max(QUICK_SECTION_TOLERANCE * bud[name], SECTION_MIN_SLACK_WORDS)):  # JSON answers cannot be made to hit the budget: expand/trim scene by scene as prose
-            out = _fit_narration(llm, lesson, name, guide, out, bud[name], covered)
-            words = sum(len(s.narration.split()) for s in out.scenes)
-        if abs(words - bud[name]) > max(SECTION_HARD_TOLERANCE * bud[name], SECTION_MIN_SLACK_WORDS):
-            raise LLMError(f"section '{name}' has {words} words after {MAX_CORRECTIONS} corrections; budget {bud[name]} (hard limit +-{int(SECTION_HARD_TOLERANCE * 100)}%)")
+        done_words = sum(len(x.narration.split()) for p_ in parts.values() for x in p_)
+        left = sum(f for n_, f, _g in lengthplan.sections_for(domains.is_security(domains.of_lesson(lesson).key)) if n_ not in parts)
+        want = int(min(bud[name] * SECTION_CARRY_MAX, max(bud[name] * SECTION_CARRY_MIN, (lengthplan.target_words(minutes) - done_words) * _frac / left)))  # earlier shortfall/overshoot is absorbed by the sections still to come
+        k = max(1, -(-want // CHUNK_WORDS))  # a local model writes ~200 words per call whatever the budget says: big sections are written in parts
+        chunks: list = []
+        for j in range(k):
+            part_guide = guide if k == 1 else (f"{guide} PART {j + 1} OF {k} of this section: {'continue exactly where the previous part stopped; ' if j else 'begin the section; '}"
+                                              f"cover only NEW material, do not repeat earlier parts{'; end the section here' if j == k - 1 else ', and do not wrap up yet'}.")
+            part = _write_part(llm, lesson, script, name, part_guide, want // k, covered + [_covered_note(x) for x in chunks],
+                               [x for p_ in parts.values() for x in p_] + chunks, quick, "" if k == 1 else f" part {j + 1}/{k}")
+            chunks += part.scenes
+        out = SectionOut(scenes=chunks)
+        words = sum(len(x.narration.split()) for x in out.scenes)
+        if abs(words - want) > max(SECTION_HARD_TOLERANCE * want, SECTION_MIN_SLACK_WORDS):
+            raise LLMError(f"section '{name}' has {words} words after {MAX_CORRECTIONS} corrections; budget {want} (hard limit +-{int(SECTION_HARD_TOLERANCE * 100)}%)")
         out = SectionOut(scenes=_ensure_bullets(llm, out.scenes))
         prior = [x for p_ in parts.values() for x in p_]
         out = _make_distinct(llm, lesson, name, prior, out)  # repair repetition now, not after 40 minutes of generation
         words = sum(len(x.narration.split()) for x in out.scenes)
         parts[name] = out.scenes
-        log.info("lesson %s section %s: done, %d words (budget %d), %d of %d sections", lesson.id, name, words, bud[name], len(parts), len(lengthplan.SECTIONS))
-        if saved and lengthplan.within(words, bud[name]):  # cross-section repetition is repaired at stitch time, so a retry never regenerates this section
+        log.info("lesson %s section %s: done, %d words (budget %d), %d of %d sections", lesson.id, name, words, want, len(parts), len(lengthplan.SECTIONS))
+        if saved and lengthplan.within(words, want):  # cross-section repetition is repaired at stitch time, so a retry never regenerates this section
             work_dir.mkdir(parents=True, exist_ok=True)
             saved.write_text(json.dumps({"key": key, "words": words, "budget": bud[name], "scenes": [x.model_dump() for x in out.scenes]}))
         covered += [_covered_note(s) for s in out.scenes]
@@ -383,8 +468,13 @@ def build_storyboard_by_sections(lesson: Lesson, script: dict, llm: LLMProvider,
             parts[name] = fixed.scenes
             done += fixed.scenes
         dup = lengthplan.repetition_issues([x for p_ in parts.values() for x in p_])
+    if dup:  # last resort, no LLM: a small model reuses stock bridging sentences; drop the later scene's echoed sentence
+        _drop_echoed_sentences(parts)
+        dup = lengthplan.repetition_issues([x for p_ in parts.values() for x in p_])
     if dup:
         raise LLMError("stitched storyboard repeats itself: " + "; ".join(dup[:3]))
+    if "demo" in parts:
+        parts["demo"] = _ensure_demo(llm, parts["demo"])
     flat = [s for name, _f, _g in lengthplan.SECTIONS for s in parts[name]]
     scenes = [s.model_copy(update={"scene_id": f"scene_{i:03d}"}) for i, s in enumerate(flat, 1)]
     sb = StoryboardData.model_validate({"lesson_title": lesson.title, "scenes": [s.model_dump() for s in scenes]})

@@ -20,7 +20,7 @@ from app.schemas import api as A
 from app.schemas.content import CurriculumRequest, LessonScriptData, StoryboardData
 from app.security import auth, redaction
 from app.security.paths import safe_name
-from app.services import claims as claims_mod, deletion, domains, generation, pipeline, qualitygate, research, techreview, youtube
+from app.services import claims as claims_mod, deletion, domains, generation, lengthplan, pipeline, qualitygate, research, techreview, youtube
 from app.services.storage import get_storage
 
 router = APIRouter(prefix="/api")
@@ -217,9 +217,10 @@ def quick_video(body: A.QuickVideoIn, db: Session = Depends(get_db), user: User 
         n += 1
         name = f"Quick: {body.topic.strip()}"[:230] + f" ({n})"
     d = domains.get(body.domain)
+    minutes = body.minutes or lengthplan.AUTO
     course = Course(name=name, description="Quick draft video (not fact-checked)", language="English", difficulty="Intermediate", domain=body.domain,
-                    target_audience=d.audience, videos_per_week=1, duration_minutes=body.minutes)
-    lesson = Lesson(position=0, title=body.topic.strip(), summary=body.topic.strip(), estimated_minutes=body.minutes, category=body.domain, draft=True)
+                    target_audience=d.audience, videos_per_week=1, duration_minutes=minutes)
+    lesson = Lesson(position=0, title=body.topic.strip(), summary=body.topic.strip(), estimated_minutes=minutes, category=body.domain, draft=True)
     mod = Module(position=0, title="Quick video")
     mod.lessons.append(lesson)
     course.modules.append(mod)

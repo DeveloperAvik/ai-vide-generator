@@ -56,6 +56,7 @@ OFFICIAL_HOSTS = {
     "googleprojectzero.blogspot.com": ("Google Project Zero", "security_community"), "msrc.microsoft.com": ("Microsoft MSRC", "vendor_docs"),
     "www.cvedetails.com": ("CVEdetails", "security_community"), "www.us-cert.gov": ("CISA", "cisa"),
     "www.lockheedmartin.com": ("Lockheed Martin", "security_community"),
+    "www.wireshark.org": ("Wireshark Foundation", "vendor_docs"), "ghidra-sre.org": ("Ghidra (NSA)", "vendor_docs"), "www.gnu.org": ("GNU Project", "vendor_docs"), "www.winitor.com": ("PEStudio (Winitor)", "vendor_docs"),  # official sites of the reverse-engineering tools
     "bloodhoundproject.org": ("BloodHound (SpecterOps)", "security_community"), "bloodhound.readthedocs.io": ("BloodHound (SpecterOps)", "security_community"),
     # github.com hosts arbitrary repos (broad trust, like exploit-db.com above) - needed to cite well-known offensive
     # security tool source (PowerSploit, Impacket, Mimikatz, etc.) that live there and nowhere more curated.
@@ -81,6 +82,10 @@ SEEDS = {  # stable, well-known OWASP Top 10 (2021) pages
     "c2": [("mitre_attack", "TA0011", "https://attack.mitre.org/tactics/TA0011/"), ("mitre_attack", "T1071", "https://attack.mitre.org/techniques/T1071/")],
     "credential dumping": [("mitre_attack", "T1003", "https://attack.mitre.org/techniques/T1003/"), ("mitre_attack", "TA0006", "https://attack.mitre.org/tactics/TA0006/")],
     "credential access": [("mitre_attack", "TA0006", "https://attack.mitre.org/tactics/TA0006/"), ("mitre_attack", "T1003", "https://attack.mitre.org/techniques/T1003/")],
+    "wireshark": [("vendor_docs", "Wireshark security advisories", "https://www.wireshark.org/security/")],
+    "kerberos": [("mitre_attack", "T1558.003", "https://attack.mitre.org/techniques/T1558/003/"), ("mitre_attack", "T1558.004", "https://attack.mitre.org/techniques/T1558/004/"),
+                 ("mitre_attack", "T1558.001", "https://attack.mitre.org/techniques/T1558/001/"), ("mitre_attack", "T1558.002", "https://attack.mitre.org/techniques/T1558/002/"),
+                 ("rfc", "RFC 4120", "https://datatracker.ietf.org/doc/html/rfc4120")],
     "mimikatz": [("mitre_attack", "S0002", "https://attack.mitre.org/software/S0002/"), ("mitre_attack", "T1003", "https://attack.mitre.org/techniques/T1003/")],
     "phishing": ("mitre_attack", "T1566", "https://attack.mitre.org/techniques/T1566/"),
     "privilege escalation": ("mitre_attack", "TA0004", "https://attack.mitre.org/tactics/TA0004/"),

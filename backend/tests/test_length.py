@@ -52,7 +52,10 @@ def test_budget_math():
 def test_section_generation_hits_budget_and_renumbers():
     llm = FakeLLM([1.0])
     sb = generation.build_storyboard_by_sections(lesson(8), {"title": "x"}, llm)
-    assert [c[0] for c in llm.calls] == [n for n, _, _ in lengthplan.SECTIONS]  # one call per section, no corrections
+    names = [c[0] for c in llm.calls]
+    assert list(dict.fromkeys(names)) == [n for n, _, _ in lengthplan.SECTIONS]  # sections in order, no corrections
+    for n, b in lengthplan.budgets(8).items():  # a section above CHUNK_WORDS is written in parts, one call each
+        assert names.count(n) == max(1, -(-b // generation.CHUNK_WORDS)), n
     ids = [s.scene_id for s in sb.scenes]
     assert ids == [f"scene_{i:03d}" for i in range(1, len(ids) + 1)]
     assert lengthplan.within(lengthplan.word_count(sb), lengthplan.target_words(8), 0.05)
@@ -152,3 +155,40 @@ def test_xss_topics_get_real_seed_sources(db):
     db.add(c); db.commit()
     got = research.collect(db, l, online=False)
     assert {s.identifier for s in got} == {"A03:2021", "XSS Prevention", "CWE-79"} and all(not s.verified for s in got)  # offline: stored, never marked verified
+
+
+# ---------------- automatic length
+class _Src:
+    def __init__(self, words, verified=True, kind="docs"):
+        self.full_text, self.excerpt, self.verified, self.kind = "word " * words, "", verified, kind
+
+
+def test_auto_length_grows_with_gathered_content_and_stays_in_range():
+    from app.services import lengthplan as lp
+    thin = lp.plan_minutes("SQL injection", "SQL injection", [_Src(800)])
+    rich = lp.plan_minutes("SQL injection", "SQL injection", [_Src(3000)] * 5)
+    assert 5 <= thin < rich <= 25
+    assert lp.plan_minutes("x", "x", [_Src(100000)] * 20) == 25
+
+
+def test_auto_length_ignores_unverified_and_guessed_sources_and_falls_back_to_the_topic():
+    from app.services import lengthplan as lp
+    junk = [_Src(3000, verified=False), _Src(3000, kind="model_suggested")]
+    assert lp.plan_minutes("Intro to DNS", "Intro to DNS", junk) == 5
+    assert lp.plan_minutes("Complete guide to DNS", "A comprehensive overview", []) > 5
+    assert lp.plan_minutes("Complete guide to DNS", "x", [_Src(9000)], draft=True) == lp.plan_minutes("Complete guide to DNS", "x", [])
+
+
+def test_demo_without_terminal_scene_gets_one_from_its_narration():
+    class Stub(FakeLLM):
+        def complete_text(self, system, prompt, max_tokens=1500):
+            return "```\n$ file sample.bin\nsample.bin: PE32 executable\n$ strings sample.bin | head\nKERNEL32.dll\n```"
+    sc = [generation.SectionScene.model_validate(x) for x in scenes_with_words(60, 3)]
+    out = generation._ensure_demo(Stub(), sc)
+    term = [s for s in out if s.type == "terminal"]
+    assert len(term) == 1 and term[0].terminal_lines[0] == "$ file sample.bin" and all("```" not in x for x in term[0].terminal_lines)
+    assert generation._ensure_demo(Stub(), out) is out  # already has one: untouched
+    class Junk(FakeLLM):
+        def complete_text(self, system, prompt, max_tokens=1500):
+            return "I cannot do that."
+    assert generation._ensure_demo(Junk(), sc) is sc  # no usable transcript: scenes stay as they were

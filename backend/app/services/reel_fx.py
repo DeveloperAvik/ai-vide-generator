@@ -33,12 +33,12 @@ class Theme:
 
 
 THEMES: dict[str, Theme] = {
-    "trending": Theme((18, 8, 40), ((255, 40, 130), (255, 150, 30), (40, 200, 255), (150, 60, 255)), (255, 226, 60), 0.035, 9, 0.35, "upper", ("flash", "slide", "wipe", "fade"), None, 1.4),
+    "trending": Theme((18, 8, 40), ((255, 40, 130), (255, 150, 30), (40, 200, 255), (150, 60, 255)), (255, 226, 60), 0.035, 9, 0.35, "upper", ("flash", "zoom", "slide", "wipe"), None, 1.4),
     "lofi": Theme((28, 18, 48), ((255, 140, 120), (150, 90, 200), (255, 190, 130), (80, 100, 200)), (255, 205, 160), 0.0, 16, 0.55, "lower", ("fade",), (255, 200, 170), 0.5),
-    "educational": Theme((8, 22, 48), ((30, 120, 255), (0, 200, 190), (100, 80, 255), (0, 150, 255)), (90, 235, 255), 0.012, 6, 0.3, "title", ("slide", "fade", "wipe"), None, 0.9),
-    "motivational": Theme((10, 10, 14), ((240, 170, 40), (200, 80, 30), (120, 80, 20), (255, 210, 120)), (255, 200, 60), 0.03, 12, 0.55, "upper", ("fade", "flash"), (255, 225, 190), 0.8),
+    "educational": Theme((8, 22, 48), ((30, 120, 255), (0, 200, 190), (100, 80, 255), (0, 150, 255)), (90, 235, 255), 0.012, 6, 0.3, "title", ("slide", "zoom", "fade", "wipe"), None, 0.9),
+    "motivational": Theme((10, 10, 14), ((240, 170, 40), (200, 80, 30), (120, 80, 20), (255, 210, 120)), (255, 200, 60), 0.03, 12, 0.55, "upper", ("zoom", "fade", "flash"), (255, 225, 190), 0.8),
     "storytelling": Theme((16, 14, 30), ((150, 60, 110), (60, 70, 150), (200, 120, 90), (40, 40, 80)), (255, 170, 190), 0.01, 14, 0.55, "title", ("fade", "wipe"), (235, 215, 230), 0.6),
-    "promo": Theme((6, 40, 44), ((20, 200, 180), (255, 200, 50), (255, 110, 70), (40, 120, 255)), (255, 235, 80), 0.03, 6, 0.25, "upper", ("slide", "wipe", "flash"), None, 1.2),
+    "promo": Theme((6, 40, 44), ((20, 200, 180), (255, 200, 50), (255, 110, 70), (40, 120, 255)), (255, 235, 80), 0.03, 6, 0.25, "upper", ("zoom", "slide", "wipe", "flash"), None, 1.2),
 }
 
 
@@ -209,16 +209,24 @@ def draw_caption(img: Image.Image, sc: SceneFx, chunk, t: float, theme: Theme):
         sc._layouts[key] = (size, *_layout(words, size, W - 190, d))
     size, pos, _ = sc._layouts[key]
     pop_in = 0.86 + 0.14 * ease_out_back(a_in)
+    rise = (1 - ease_out_back(a_in)) * 38  # chunk slides up into place
     for i, cx, cy in pos:
         _, w0, w1 = chunk[i]
+        x, y = W / 2 + cx * pop_in, 320 + cy * pop_in + rise
         if t < w0:
             col, al, s = (255, 255, 255), 150, 1.0
         elif t < w1:
             k = clamp((t - w0) / 0.16)
-            col, al, s = theme.accent, 255, 1 + 0.10 * math.sin(math.pi * k)
+            col, al, s = (18, 14, 28), 255, 1 + 0.10 * math.sin(math.pi * k)
+            fs = max(20, int(size * s * pop_in))
+            tw, pad = d.textlength(words[i], font=font(fs)), size * 0.16
+            d.rounded_rectangle([x - tw / 2 - pad, y - size * 0.6, x + tw / 2 + pad, y + size * 0.58], int(size * 0.26),
+                                fill=(*theme.accent, int(255 * a_in * ease_out_back(k * 2))))
+            d.text((x, y), words[i], font=font(fs), fill=(*col, int(al * a_in)), anchor="mm")
+            continue
         else:
             col, al, s = (255, 255, 255), 255, 1.0
-        _stroke_text(d, (W / 2 + cx * pop_in, 320 + cy * pop_in), words[i], max(20, int(size * s * pop_in)), col, int(al * a_in))
+        _stroke_text(d, (x, y), words[i], max(20, int(size * s * pop_in)), col, int(al * a_in))
     img.paste(layer, (0, 1290 - 320), layer)
 
 
@@ -256,7 +264,7 @@ def draw_title(img: Image.Image, sc: SceneFx, lt: float, theme: Theme):
         if k <= 0:
             continue
         e = ease_out_back(k)
-        _stroke_text(d, (W / 2 + cx, 450 + cy + (1 - clamp(k)) * 40), words[i], max(20, int(size * (0.55 + 0.45 * e))), theme.accent if i == hot else (255, 255, 255), int(255 * clamp(k * 2)), 10)
+        _stroke_text(d, (W / 2 + cx, 450 + cy + (1 - clamp(k)) * 40 + 7 * math.sin(lt * 1.8 + i * 0.6) * clamp(k)), words[i], max(20, int(size * (0.55 + 0.45 * e))), theme.accent if i == hot else (255, 255, 255), int(255 * clamp(k * 2)), 10)
     bw = int(clamp((lt - 0.55) / 0.4) * 360)
     if bw > 0:
         d.rounded_rectangle([W / 2 - bw / 2, 450 + bh / 2 + 34, W / 2 + bw / 2, 450 + bh / 2 + 50], 8, fill=(*theme.accent, 255))
@@ -282,6 +290,13 @@ def transition(a: np.ndarray, b: np.ndarray, p: float, kind: str, accent: Color)
         k = e * 2 if e < 0.5 else (1 - e) * 2
         src = a if e < 0.5 else b
         return (src.astype(np.uint16) * int((1 - 0.92 * k) * 256) + int(white * 0.92 * k * 256) >> 8).astype(np.uint8)
+    if kind == "zoom":
+        def scaled(x: np.ndarray, z: float) -> np.ndarray:
+            im = Image.fromarray(x).resize((int(W * z), int(H * z)), Image.BILINEAR)
+            l, t = (im.width - W) // 2, (im.height - H) // 2
+            return np.asarray(im.crop((l, t, l + W, t + H)))
+        a2, b2, k = scaled(a, 1 + 0.35 * e), scaled(b, 1.25 - 0.25 * e), int(e * 256)
+        return ((a2.astype(np.uint16) * (256 - k) + b2.astype(np.uint16) * k) >> 8).astype(np.uint8)
     k = int(e * 256)
     return ((a.astype(np.uint16) * (256 - k) + b.astype(np.uint16) * k) >> 8).astype(np.uint8)
 
@@ -343,4 +358,6 @@ class ReelCanvas:
         reg = out[96:108, 60:W - 60]
         reg[:] = (reg.astype(np.uint16) * 184 + 255 * 72 >> 8).astype(np.uint8)
         out[96:108, 60:60 + pw] = self.theme.accent
+        if pw > 0:  # glowing playhead dot
+            out[92:112, 60 + pw - 2:60 + pw + 10] = (255, 255, 255)
         return out

@@ -100,6 +100,11 @@ def run_research(db: Session, lesson: Lesson, extra_urls=None, online=True):
 def run_script(db: Session, lesson: Lesson, llm: LLMProvider | None = None):
     with stage(db, lesson, "script"):
         srcs = db.query(ResearchSource).filter_by(lesson_id=lesson.id).all()
+        if lesson.estimated_minutes == lengthplan.AUTO:  # length not fixed by the user: decide it from the topic and what research gathered
+            lesson.estimated_minutes = lengthplan.plan_minutes(lesson.title, lesson.summary, srcs, lesson.draft)
+            log(db, lesson, "script", f"video length decided automatically: {lesson.estimated_minutes} min "
+                f"(from {sum(1 for x in srcs if x.verified)} verified sources and the topic)")
+            db.commit()
         generation.generate_script(db, lesson, llm or get_llm(), srcs)
         set_status(db, lesson, S.SCRIPT_GENERATED)
 

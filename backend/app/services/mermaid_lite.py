@@ -23,8 +23,8 @@ def _statements(src: str):
     """Valid Mermaid allows `;` between statements, a header followed by a statement, and chains `A --> B --> C`."""
     for raw in re.split(r"[\n]|;(?![^\[\]]*\])", src):
         line = raw.strip()
-        if not line or line.startswith("%%"):
-            continue
+        if not line or line.startswith("%%") or re.fullmatch(r"(?:subgraph\b.*|end)", line):
+            continue  # grouping boxes are not drawn; their member edges still are
         m = HEADER.match(line)
         if m:
             yield ("header", m.group(1))
@@ -37,17 +37,24 @@ def _statements(src: str):
         if len(parts) == 1 or any(p is None for p in pieces):
             yield ("edge", line)
             continue
-        # a statement per arrow; `B --> C B --> D` on one line (models drop the newlines) puts two nodes between arrows
+        # a statement per arrow; `B --> C B --> D` on one line (models drop the newlines) puts two nodes between arrows,
+        # and `A --> B C D A --> E` more: the first is the target, the last the next source, any between stand alone
+        for tok in pieces[0][:-1]:
+            yield ("node", tok)
         left = pieces[0][-1]
         for op, nxt in zip(ops, pieces[1:]):
             yield ("edge", left + op + nxt[0])
+            for tok in nxt[1:-1]:
+                yield ("node", tok)
             left = nxt[-1]
+        for tok in pieces[-1][1:]:
+            yield ("node", tok)
 
 
 def _split_nodes(seg: str):
-    """The 1-2 node tokens in a segment between arrows, or None if it is not just nodes."""
+    """The node tokens in a segment between arrows, or None if it is not just nodes."""
     toks = [m.group(0) for m in re.finditer(NODE, seg)]
-    if not toks or len(toks) > 2 or re.sub(r"\s+", "", "".join(toks)) != re.sub(r"\s+", "", seg):
+    if not toks or re.sub(r"\s+", "", "".join(toks)) != re.sub(r"\s+", "", seg):
         return None
     return toks
 
@@ -57,6 +64,13 @@ def parse(src: str) -> Graph:
     for kind, line in _statements(src):
         if kind == "header":
             g.direction = "LR" if line in ("LR", "RL") else "TD"
+            continue
+        if kind == "node":
+            nm = re.fullmatch(NODE, line)
+            nid, br, lbl = nm.group(1), nm.group(2), nm.group(3)
+            lbl = lbl.strip().strip('"') if lbl else lbl
+            if nid not in g.nodes or lbl:
+                g.nodes[nid] = (lbl or g.nodes.get(nid, (nid, 0))[0], {"{": "diamond", "((": "circle"}.get(br or "", "box") if br else g.nodes.get(nid, (0, "box"))[1])
             continue
         m = EDGE.match(line)
         if not m:
